@@ -27,7 +27,7 @@ class TestTxtParser:
         text_crlf = b"Line 1\r\nLine 2\r\nLine 3"
         result = self.parser.parse(text_crlf)
         assert "\r" not in result.text
-        assert "Line 1\nLine 2\nLine 3" == result.text
+        assert result.text == "Line 1\nLine 2\nLine 3"
 
     def test_parse_empty_bytes_raises(self, empty_bytes):
         with pytest.raises(EmptyFileError):

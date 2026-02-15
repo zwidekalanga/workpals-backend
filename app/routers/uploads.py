@@ -1,4 +1,5 @@
 import logging
+from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException
 
@@ -33,12 +34,14 @@ async def create_upload(
     file_type_map = {"pdf": "pdf", "docx": "docx", "txt": "txt"}
     db_file_type = file_type_map.get(body.file_type, body.file_type)
 
+    user_id = cast("str", user.id)
+
     # Insert upload record
     result = (
         await supabase.table("uploads")
         .insert(
             {
-                "user_id": user.id,
+                "user_id": user_id,
                 "file_name": body.file_name,
                 "file_type": db_file_type,
                 "file_size_bytes": body.file_size,
@@ -50,7 +53,8 @@ async def create_upload(
         .execute()
     )
 
-    upload_id = result.data[0]["id"]
+    rows = cast("list[dict[str, Any]]", result.data)
+    upload_id = cast("str", rows[0]["id"])
 
     # Enqueue parse job
     await arq_pool.enqueue_job("parse_document", upload_id)
@@ -74,14 +78,13 @@ async def delete_upload(upload_id: str, user: CurrentUser):
     )
 
     # Fetch upload (RLS ensures ownership via service role — verify manually)
-    result = (
-        await supabase.table("uploads").select("*").eq("id", upload_id).execute()
-    )
+    result = await supabase.table("uploads").select("*").eq("id", upload_id).execute()
     if not result.data:
         raise HTTPException(status_code=404, detail="Upload not found")
 
-    upload = result.data[0]
-    if upload["user_id"] != user.id:
+    rows = cast("list[dict[str, Any]]", result.data)
+    upload = rows[0]
+    if upload["user_id"] != cast("str", user.id):
         raise HTTPException(status_code=403, detail="Not authorized")
 
     # Delete from storage
@@ -106,19 +109,18 @@ async def get_upload_status(upload_id: str, user: CurrentUser):
         settings.supabase_service_key.get_secret_value(),
     )
 
-    result = (
-        await supabase.table("uploads").select("*").eq("id", upload_id).execute()
-    )
+    result = await supabase.table("uploads").select("*").eq("id", upload_id).execute()
     if not result.data:
         raise HTTPException(status_code=404, detail="Upload not found")
 
-    upload = result.data[0]
-    if upload["user_id"] != user.id:
+    rows = cast("list[dict[str, Any]]", result.data)
+    upload = rows[0]
+    if upload["user_id"] != cast("str", user.id):
         raise HTTPException(status_code=403, detail="Not authorized")
 
     response = UploadStatusResponse(
         upload_id=upload_id,
-        status=upload["status"],
+        status=cast("str", upload["status"]),
     )
 
     # If parsed, include parsed document details
@@ -130,7 +132,8 @@ async def get_upload_status(upload_id: str, user: CurrentUser):
             .execute()
         )
         if parsed.data:
-            doc = parsed.data[0]
+            parsed_rows = cast("list[dict[str, Any]]", parsed.data)
+            doc = parsed_rows[0]
             response.word_count = doc.get("word_count")
             response.page_count = doc.get("page_count")
             response.quality_score = doc.get("parse_quality_score")
@@ -152,9 +155,9 @@ async def list_uploads(user: CurrentUser):
     result = (
         await supabase.table("uploads")
         .select("id, file_name, file_type, upload_type, status, created_at")
-        .eq("user_id", user.id)
+        .eq("user_id", cast("str", user.id))
         .order("created_at", desc=True)
         .execute()
     )
 
-    return UploadListResponse(uploads=result.data)
+    return UploadListResponse(uploads=cast("list[Any]", result.data))

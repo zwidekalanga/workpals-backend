@@ -37,8 +37,9 @@ class TestPdfParser:
 
     def test_parse_empty_pdf_raises(self):
         """A valid PDF with no text content."""
-        import pymupdf
         from io import BytesIO
+
+        import pymupdf
 
         doc = pymupdf.Document()
         doc.new_page()  # Empty page

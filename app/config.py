@@ -14,7 +14,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    app_name: str = "workpals-api"
+    app_name: str = "workpals-backend"
     environment: str = "development"
     debug: bool = False
     supabase_url: str = "http://localhost:54321"
@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379"
     openrouter_api_key: SecretStr = SecretStr("")
     allowed_origins: str = "http://localhost:3000"
+    paystack_secret_key: SecretStr = SecretStr("")
+    paystack_public_key: str = ""
 
     @field_validator("allowed_origins", mode="before")
     @classmethod

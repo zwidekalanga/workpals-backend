@@ -3,4 +3,4 @@ from app.services.parsing.models import ParseResult
 from app.services.parsing.quality import ParseQualityScorer
 from app.services.parsing.service import ParsingService
 
-__all__ = ["ParseResult", "ParsingService", "ParseQualityScorer", "get_parser"]
+__all__ = ["ParseQualityScorer", "ParseResult", "ParsingService", "get_parser"]

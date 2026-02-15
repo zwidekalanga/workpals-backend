@@ -24,13 +24,13 @@ class PdfParser:
             raise CorruptedFileError(f"Cannot open PDF: {e}") from e
 
         try:
-            if doc.needs_pass:
-                if not doc.authenticate(""):
-                    raise PasswordProtectedError("PDF is password-protected")
+            if doc.needs_pass and not doc.authenticate(""):
+                raise PasswordProtectedError("PDF is password-protected")
 
             pages: list[str] = []
             for page in doc:
-                text = page.get_text(sort=True)
+                raw = page.get_text(sort=True)
+                text = raw if isinstance(raw, str) else str(raw)
                 if text.strip():
                     pages.append(text.strip())
 

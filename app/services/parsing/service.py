@@ -24,9 +24,7 @@ class ParsingService:
     async def parse_file(self, storage_path: str, file_name: str) -> ParseOutput:
         """Download a file from Storage, parse it, and score quality."""
         # Download file from Supabase Storage
-        file_bytes = await self._supabase.storage.from_("documents").download(
-            storage_path
-        )
+        file_bytes = await self._supabase.storage.from_("documents").download(storage_path)
 
         # Get parser for the file type
         parser = get_parser(file_name)

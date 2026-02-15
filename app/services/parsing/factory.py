@@ -1,4 +1,4 @@
-import os
+from pathlib import Path
 
 from app.services.parsing.base import FileParser
 from app.services.parsing.docx_parser import DocxParser
@@ -20,7 +20,7 @@ _register_defaults()
 
 def get_parser(filename: str) -> FileParser:
     """Return the appropriate parser for the given filename."""
-    _, ext = os.path.splitext(filename.lower())
+    ext = Path(filename.lower()).suffix
     if ext not in _PARSERS:
         raise UnsupportedFileTypeError(
             f"Unsupported file type: '{ext}'. Supported: {list(_PARSERS.keys())}"
