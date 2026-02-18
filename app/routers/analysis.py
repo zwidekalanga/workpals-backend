@@ -38,6 +38,35 @@ async def resolve_pipeline_run(identifier: str, supabase: Any) -> dict[str, Any]
     return rows[0]
 
 
+async def _decrement_usage(supabase: Any, user_id: str) -> None:
+    """Decrement the usage counter for the current billing period. Best-effort."""
+    from datetime import UTC, date, datetime
+
+    now = datetime.now(tz=UTC)
+    period_start = date(now.year, now.month, 1)
+
+    try:
+        usage_resp = (
+            await supabase.table("usage_tracking")
+            .select("analyses_used")
+            .eq("user_id", user_id)
+            .eq("period_start", period_start.isoformat())
+            .execute()
+        )
+        usage_rows = cast("list[dict[str, Any]]", usage_resp.data) if usage_resp.data else []
+        if usage_rows:
+            current = cast("int", usage_rows[0]["analyses_used"])
+            await (
+                supabase.table("usage_tracking")
+                .update({"analyses_used": max(current - 1, 0)})
+                .eq("user_id", user_id)
+                .eq("period_start", period_start.isoformat())
+                .execute()
+            )
+    except Exception:
+        logger.warning("Failed to decrement usage for user=%s", user_id)
+
+
 @router.get("/reports", response_model=list[ReportSummaryResponse])
 async def list_reports(
     current_user: CurrentUser,
@@ -233,13 +262,31 @@ async def start_analysis(
         .execute()
     )
 
-    # 7. Increment usage counter
+    # 7. Increment usage counter (upsert: create row if first analysis this period)
     if usage_rows:
         await (
             supabase.table("usage_tracking")
             .update({"analyses_used": cast("int", usage_rows[0]["analyses_used"]) + 1})
             .eq("user_id", user_id)
             .eq("period_start", period_start.isoformat())
+            .execute()
+        )
+    else:
+        period_end = date(
+            now.year + (1 if now.month == 12 else 0),
+            (now.month % 12) + 1,
+            1,
+        )
+        await (
+            supabase.table("usage_tracking")
+            .insert(
+                {
+                    "user_id": user_id,
+                    "period_start": period_start.isoformat(),
+                    "period_end": period_end.isoformat(),
+                    "analyses_used": 1,
+                }
+            )
             .execute()
         )
 
@@ -345,6 +392,9 @@ async def cancel_analysis(
                 cancelled_jobs.append(event["job_id"])
             except Exception:
                 logger.warning("Failed to abort job %s", event["job_id"])
+
+    # Decrement usage counter
+    await _decrement_usage(supabase, current_user.id)
 
     logger.info("Cancelled analysis: run=%s aborted_jobs=%s", real_id, cancelled_jobs)
 
