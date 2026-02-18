@@ -1,3 +1,6 @@
+-- Enable pgcrypto for gen_random_bytes
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+
 -- Add short_id column for URL-safe, obfuscated pipeline references
 ALTER TABLE public.pipeline_runs
   ADD COLUMN short_id text;
@@ -5,7 +8,7 @@ ALTER TABLE public.pipeline_runs
 -- Backfill existing rows with random 11-char base64url IDs
 UPDATE public.pipeline_runs
   SET short_id = substr(
-    replace(replace(encode(gen_random_bytes(8), 'base64'), '+', '-'), '/', '_'),
+    replace(replace(encode(extensions.gen_random_bytes(8), 'base64'), '+', '-'), '/', '_'),
     1, 11
   )
   WHERE short_id IS NULL;

@@ -1,4 +1,5 @@
 import logging
+import secrets
 from typing import Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -20,6 +21,23 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/analyze", tags=["analysis"])
 
 
+async def resolve_pipeline_run(identifier: str, supabase: Any) -> dict[str, Any]:
+    """Resolve a pipeline run by UUID or short_id. Returns the row dict or raises 404."""
+    # Try UUID first (36-char format with hyphens)
+    is_uuid = len(identifier) == 36 and identifier.count("-") == 4
+    if is_uuid:
+        resp = await supabase.table("pipeline_runs").select("*").eq("id", identifier).execute()
+    else:
+        resp = (
+            await supabase.table("pipeline_runs").select("*").eq("short_id", identifier).execute()
+        )
+
+    rows = cast("list[dict[str, Any]]", resp.data) if resp.data else []
+    if not rows:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+    return rows[0]
+
+
 @router.get("/reports", response_model=list[ReportSummaryResponse])
 async def list_reports(
     current_user: CurrentUser,
@@ -38,7 +56,7 @@ async def list_reports(
     # Fetch pipeline runs for this user
     runs_resp = (
         await supabase.table("pipeline_runs")
-        .select("id, status, cv_upload_id, jd_upload_id, created_at")
+        .select("id, short_id, status, cv_upload_id, jd_upload_id, created_at")
         .eq("user_id", user_id)
         .order("created_at", desc=True)
         .execute()
@@ -83,6 +101,7 @@ async def list_reports(
         results.append(
             ReportSummaryResponse(
                 pipeline_run_id=run["id"],
+                short_id=run["short_id"],
                 status=run["status"],
                 overall_score=scores.get(run["id"]),
                 cv_file_name=upload_names.get(run["cv_upload_id"], "Unknown"),
@@ -176,6 +195,7 @@ async def start_analysis(
         raise HTTPException(status_code=403, detail="Analysis quota exceeded")
 
     # 4. Create pipeline_runs record
+    short_id = secrets.token_urlsafe(8)
     run_resp = (
         await supabase.table("pipeline_runs")
         .insert(
@@ -185,6 +205,7 @@ async def start_analysis(
                 "jd_upload_id": request.jd_upload_id,
                 "status": "queued",
                 "insight_strategy": request.insight_strategy or "linear",
+                "short_id": short_id,
             }
         )
         .execute()
@@ -224,7 +245,7 @@ async def start_analysis(
 
     logger.info("Started analysis: run=%s user=%s", pipeline_run_id, user_id)
 
-    return AnalysisResponse(pipeline_run_id=pipeline_run_id, status="processing")
+    return AnalysisResponse(pipeline_run_id=pipeline_run_id, short_id=short_id, status="processing")
 
 
 @router.get("/{pipeline_run_id}", response_model=AnalysisStatusResponse)
@@ -241,21 +262,17 @@ async def get_analysis_status(
         settings.supabase_service_key.get_secret_value(),
     )
 
-    # Fetch pipeline run
-    run_resp = await supabase.table("pipeline_runs").select("*").eq("id", pipeline_run_id).execute()
-    if not run_resp.data:
-        raise HTTPException(status_code=404, detail="Pipeline run not found")
-
-    run_rows = cast("list[dict[str, Any]]", run_resp.data)
-    run = run_rows[0]
+    run = await resolve_pipeline_run(pipeline_run_id, supabase)
     if run["user_id"] != current_user.id:
         raise HTTPException(status_code=403, detail="Not your pipeline run")
+
+    real_id = cast("str", run["id"])
 
     # Fetch events
     events_resp = (
         await supabase.table("pipeline_events")
         .select("*")
-        .eq("pipeline_run_id", pipeline_run_id)
+        .eq("pipeline_run_id", real_id)
         .order("created_at")
         .execute()
     )
@@ -274,7 +291,8 @@ async def get_analysis_status(
     ]
 
     return AnalysisStatusResponse(
-        pipeline_run_id=pipeline_run_id,
+        pipeline_run_id=real_id,
+        short_id=cast("str", run["short_id"]),
         status=cast("str", run["status"]),
         events=events,
         error=cast("str | None", run.get("error")),
@@ -296,31 +314,24 @@ async def cancel_analysis(
         settings.supabase_service_key.get_secret_value(),
     )
 
-    # Verify ownership and status
-    run_resp = await supabase.table("pipeline_runs").select("*").eq("id", pipeline_run_id).execute()
-    if not run_resp.data:
-        raise HTTPException(status_code=404, detail="Pipeline run not found")
-
-    run_rows = cast("list[dict[str, Any]]", run_resp.data)
-    run = run_rows[0]
+    run = await resolve_pipeline_run(pipeline_run_id, supabase)
     if run["user_id"] != current_user.id:
         raise HTTPException(status_code=403, detail="Not your pipeline run")
     if run["status"] != "processing":
         raise HTTPException(status_code=400, detail="Pipeline is not processing")
 
+    real_id = cast("str", run["id"])
+
     # Set status to cancelled
     await (
-        supabase.table("pipeline_runs")
-        .update({"status": "cancelled"})
-        .eq("id", pipeline_run_id)
-        .execute()
+        supabase.table("pipeline_runs").update({"status": "cancelled"}).eq("id", real_id).execute()
     )
 
     # Abort active arq jobs
     events_resp = (
         await supabase.table("pipeline_events")
         .select("job_id")
-        .eq("pipeline_run_id", pipeline_run_id)
+        .eq("pipeline_run_id", real_id)
         .eq("status", "started")
         .execute()
     )
@@ -335,7 +346,7 @@ async def cancel_analysis(
             except Exception:
                 logger.warning("Failed to abort job %s", event["job_id"])
 
-    logger.info("Cancelled analysis: run=%s aborted_jobs=%s", pipeline_run_id, cancelled_jobs)
+    logger.info("Cancelled analysis: run=%s aborted_jobs=%s", real_id, cancelled_jobs)
 
     return {"status": "cancelled", "aborted_jobs": cancelled_jobs}
 
@@ -355,23 +366,19 @@ async def retry_analysis(
         settings.supabase_service_key.get_secret_value(),
     )
 
-    # Verify ownership and status
-    run_resp = await supabase.table("pipeline_runs").select("*").eq("id", pipeline_run_id).execute()
-    if not run_resp.data:
-        raise HTTPException(status_code=404, detail="Pipeline run not found")
-
-    run_rows = cast("list[dict[str, Any]]", run_resp.data)
-    run = run_rows[0]
+    run = await resolve_pipeline_run(pipeline_run_id, supabase)
     if run["user_id"] != current_user.id:
         raise HTTPException(status_code=403, detail="Not your pipeline run")
     if run["status"] != "failed":
         raise HTTPException(status_code=400, detail="Pipeline has not failed")
 
+    real_id = cast("str", run["id"])
+
     # Find the failed stage
     events_resp = (
         await supabase.table("pipeline_events")
         .select("stage, job_id")
-        .eq("pipeline_run_id", pipeline_run_id)
+        .eq("pipeline_run_id", real_id)
         .eq("status", "failed")
         .order("created_at", desc=True)
         .execute()
@@ -402,18 +409,18 @@ async def retry_analysis(
         raise HTTPException(status_code=400, detail=f"Cannot retry stage: {failed_stage}")
 
     # Re-enqueue the failed stage
-    job_id = f"{pipeline_run_id}:{func_name}:retry"
-    await redis.enqueue_job(func_name, pipeline_run_id, _job_id=job_id)
+    job_id = f"{real_id}:{func_name}:retry"
+    await redis.enqueue_job(func_name, real_id, _job_id=job_id)
 
     # Update status back to processing
     await (
         supabase.table("pipeline_runs")
         .update({"status": "processing", "error": None})
-        .eq("id", pipeline_run_id)
+        .eq("id", real_id)
         .execute()
     )
 
-    logger.info("Retrying analysis: run=%s stage=%s", pipeline_run_id, failed_stage)
+    logger.info("Retrying analysis: run=%s stage=%s", real_id, failed_stage)
 
     return {"status": "processing", "retried_stage": failed_stage, "job_id": job_id}
 
@@ -432,23 +439,15 @@ async def get_match_report(
         settings.supabase_service_key.get_secret_value(),
     )
 
-    # Verify ownership
-    run_resp = (
-        await supabase.table("pipeline_runs").select("user_id").eq("id", pipeline_run_id).execute()
-    )
-    if not run_resp.data:
-        raise HTTPException(status_code=404, detail="Pipeline run not found")
-
-    run_rows = cast("list[dict[str, Any]]", run_resp.data)
-    if run_rows[0]["user_id"] != current_user.id:
+    run = await resolve_pipeline_run(pipeline_run_id, supabase)
+    if run["user_id"] != current_user.id:
         raise HTTPException(status_code=403, detail="Not your pipeline run")
+
+    real_id = cast("str", run["id"])
 
     # Fetch report
     report_resp = (
-        await supabase.table("match_reports")
-        .select("*")
-        .eq("pipeline_run_id", pipeline_run_id)
-        .execute()
+        await supabase.table("match_reports").select("*").eq("pipeline_run_id", real_id).execute()
     )
     if not report_resp.data:
         raise HTTPException(status_code=404, detail="Match report not found")
@@ -457,7 +456,7 @@ async def get_match_report(
     report = report_rows[0]
 
     return MatchReportResponse(
-        pipeline_run_id=pipeline_run_id,
+        pipeline_run_id=real_id,
         overall_score=report["overall_score"],
         scores=report["scores"],
         evidence=report["evidence"],
@@ -490,22 +489,17 @@ async def apply_fix(
         settings.supabase_service_key.get_secret_value(),
     )
 
-    # Verify ownership
-    run_resp = (
-        await supabase.table("pipeline_runs").select("user_id").eq("id", pipeline_run_id).execute()
-    )
-    if not run_resp.data:
-        raise HTTPException(status_code=404, detail="Pipeline run not found")
-
-    run_rows = cast("list[dict[str, Any]]", run_resp.data)
-    if run_rows[0]["user_id"] != current_user.id:
+    run = await resolve_pipeline_run(pipeline_run_id, supabase)
+    if run["user_id"] != current_user.id:
         raise HTTPException(status_code=403, detail="Not your pipeline run")
+
+    real_id = cast("str", run["id"])
 
     # Fetch current report
     report_resp = (
         await supabase.table("match_reports")
         .select("id, applied_patches, fix_patches")
-        .eq("pipeline_run_id", pipeline_run_id)
+        .eq("pipeline_run_id", real_id)
         .execute()
     )
     if not report_resp.data:
@@ -538,10 +532,10 @@ async def apply_fix(
     scoring_service = ScoringService(supabase, llm_client, embedding_client)
 
     try:
-        new_scores = await scoring_service.rescore_skills(pipeline_run_id, applied)
+        new_scores = await scoring_service.rescore_skills(real_id, applied)
         scores_dict = new_scores.model_dump()
     except Exception:
-        logger.warning("Rescore failed for run %s, scores unchanged", pipeline_run_id)
+        logger.warning("Rescore failed for run %s, scores unchanged", real_id)
         scores_dict = None
 
     # Update applied_patches and scores
@@ -579,22 +573,17 @@ async def submit_clarification(
         settings.supabase_service_key.get_secret_value(),
     )
 
-    # Verify ownership
-    run_resp = (
-        await supabase.table("pipeline_runs").select("user_id").eq("id", pipeline_run_id).execute()
-    )
-    if not run_resp.data:
-        raise HTTPException(status_code=404, detail="Pipeline run not found")
-
-    run_rows = cast("list[dict[str, Any]]", run_resp.data)
-    if run_rows[0]["user_id"] != current_user.id:
+    run = await resolve_pipeline_run(pipeline_run_id, supabase)
+    if run["user_id"] != current_user.id:
         raise HTTPException(status_code=403, detail="Not your pipeline run")
+
+    real_id = cast("str", run["id"])
 
     # Fetch current report
     report_resp = (
         await supabase.table("match_reports")
         .select("id, scores, overall_score, applied_patches, fix_patches, clarification_questions")
-        .eq("pipeline_run_id", pipeline_run_id)
+        .eq("pipeline_run_id", real_id)
         .execute()
     )
     if not report_resp.data:
@@ -626,9 +615,9 @@ async def submit_clarification(
     applied = report.get("applied_patches") or []
     base_scores = MatchScores(**pre_scores)
     try:
-        base_scores = await scoring_service.rescore_skills(pipeline_run_id, applied)
+        base_scores = await scoring_service.rescore_skills(real_id, applied)
     except Exception:
-        logger.warning("Rescore failed for run %s, using existing scores as base", pipeline_run_id)
+        logger.warning("Rescore failed for run %s, using existing scores as base", real_id)
 
     # Apply clarification boost independently of rescore success
     questions = report.get("clarification_questions") or []
@@ -719,26 +708,17 @@ async def export_cv_pdf(
         settings.supabase_service_key.get_secret_value(),
     )
 
-    # Verify ownership
-    run_resp = (
-        await supabase.table("pipeline_runs")
-        .select("user_id, cv_upload_id")
-        .eq("id", pipeline_run_id)
-        .execute()
-    )
-    if not run_resp.data:
-        raise HTTPException(status_code=404, detail="Pipeline run not found")
-
-    run_rows = cast("list[dict[str, Any]]", run_resp.data)
-    run = run_rows[0]
+    run = await resolve_pipeline_run(pipeline_run_id, supabase)
     if run["user_id"] != current_user.id:
         raise HTTPException(status_code=403, detail="Not your pipeline run")
+
+    real_id = cast("str", run["id"])
 
     # Fetch report with patches and scores
     report_resp = (
         await supabase.table("match_reports")
         .select("fix_patches, applied_patches, scores")
-        .eq("pipeline_run_id", pipeline_run_id)
+        .eq("pipeline_run_id", real_id)
         .execute()
     )
     if not report_resp.data:
@@ -763,7 +743,7 @@ async def export_cv_pdf(
     cv_struct_resp = (
         await supabase.table("cv_structures")
         .select("parsed_data")
-        .eq("pipeline_run_id", pipeline_run_id)
+        .eq("pipeline_run_id", real_id)
         .execute()
     )
     if cv_struct_resp.data:
