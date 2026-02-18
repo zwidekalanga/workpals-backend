@@ -5,8 +5,39 @@ from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from functools import wraps
 from typing import Any
+from typing import cast as typing_cast
 
 logger = logging.getLogger(__name__)
+
+
+async def _decrement_usage(supabase: Any, user_id: str) -> None:
+    """Decrement the usage counter for the current billing period. Best-effort."""
+    from datetime import date
+
+    now = datetime.now(tz=UTC)
+    period_start = date(now.year, now.month, 1)
+
+    try:
+        usage_resp = (
+            await supabase.table("usage_tracking")
+            .select("analyses_used")
+            .eq("user_id", user_id)
+            .eq("period_start", period_start.isoformat())
+            .execute()
+        )
+        usage_rows = typing_cast("list[dict[str, Any]]", usage_resp.data) if usage_resp.data else []
+        if usage_rows:
+            current = typing_cast("int", usage_rows[0]["analyses_used"])
+            await (
+                supabase.table("usage_tracking")
+                .update({"analyses_used": max(current - 1, 0)})
+                .eq("user_id", user_id)
+                .eq("period_start", period_start.isoformat())
+                .execute()
+            )
+    except Exception:
+        logger.warning("Failed to decrement usage for user=%s", user_id)
+
 
 # Maps (current_stage, doc_type) → next arq function name.
 # If the key is absent, the pipeline is complete for that branch.
@@ -292,7 +323,7 @@ def pipeline_stage(stage_name: str) -> Callable:
             # 1. Check if pipeline is cancelled before executing
             run_response = (
                 await supabase.table("pipeline_runs")
-                .select("status")
+                .select("status, user_id")
                 .eq("id", pipeline_run_id)
                 .execute()
             )
@@ -383,6 +414,12 @@ def pipeline_stage(stage_name: str) -> Callable:
                             .eq("id", pipeline_run_id)
                             .execute()
                         )
+                        # Decrement usage — pipeline failed permanently
+                        run_user_id = (
+                            run_response.data[0].get("user_id") if run_response.data else None
+                        )
+                        if run_user_id:
+                            await _decrement_usage(supabase, run_user_id)
                     except Exception:
                         logger.exception(
                             "Failed to update pipeline_runs status for run=%s",
