@@ -11,6 +11,7 @@ class AnalysisRequest(BaseModel):
 
 class AnalysisResponse(BaseModel):
     pipeline_run_id: str
+    short_id: str
     status: str
 
 
@@ -25,6 +26,7 @@ class PipelineEventResponse(BaseModel):
 
 class AnalysisStatusResponse(BaseModel):
     pipeline_run_id: str
+    short_id: str
     status: str
     events: list[PipelineEventResponse]
     error: str | None = None
@@ -50,6 +52,7 @@ class MatchReportResponse(BaseModel):
 
 class ReportSummaryResponse(BaseModel):
     pipeline_run_id: str
+    short_id: str
     status: str
     overall_score: float | None = None
     cv_file_name: str
